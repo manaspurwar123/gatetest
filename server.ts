@@ -19,6 +19,11 @@ app.get(["/health", "/api/health"], (_req, res) => {
   res.json({ status: "ok", uptime: process.uptime() });
 });
 
+// Public config endpoint to tell frontend whether Gemini API is configured
+app.get('/api/config', (_req, res) => {
+  res.json({ geminiConfigured: !!process.env.GEMINI_API_KEY });
+});
+
 // Initialize Gemini
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY || "dummy",
@@ -29,109 +34,220 @@ const ai = new GoogleGenAI({
   },
 });
 
+function normalizeText(text: string) {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/\u00a0/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function parseQuestionsFromText(text: string) {
+  const cleaned = normalizeText(text);
+  if (!cleaned) return [];
+
+  const lines = cleaned.split("\n").map((line) => line.trim()).filter(Boolean);
+  const questions: any[] = [];
+  let current: any = null;
+
+  const finalizeQuestion = () => {
+    if (!current) return;
+
+    const questionText = current.text.join(" ").trim();
+    if (!questionText) {
+      current = null;
+      return;
+    }
+
+    const options = current.options.slice(0, 4);
+    const answer = current.answer?.trim() || "";
+    const type = options.length > 0 ? "MCQ" : "NAT";
+    const correctAnswer = options.length > 0
+      ? (answer ? String(["A", "B", "C", "D"].indexOf(answer.toUpperCase())) : "0")
+      : answer || "0";
+
+    questions.push({
+      type,
+      text: questionText,
+      options,
+      correctAnswer: correctAnswer !== "-1" ? correctAnswer : "0",
+      positiveMarks: current.positiveMarks || 1,
+      negativeMarks: current.negativeMarks || 0,
+      solution: current.solution.join(" ").trim(),
+    });
+    current = null;
+  };
+
+  const isQuestionStart = (line: string) => {
+    return /^(q(?:uestion)?\s*)?(\d+|[ivx]+)[\.):-]\s*/i.test(line) || /^(\d+)[\.)]\s+/i.test(line);
+  };
+
+  const isOptionLine = (line: string) => {
+    return /^(\(?[A-Da-d]\)?|[1-4])[\.\):]\s+/.test(line) || /^option\s*[1-4]\s*[:\-]/i.test(line);
+  };
+
+  const isAnswerLine = (line: string) => {
+    return /^(answer|correct\s*answer|ans)\s*[:\-]/i.test(line);
+  };
+
+  const isMarksLine = (line: string) => {
+    return /^(marks?|positive\s*marks?|negative\s*marks?)\s*[:\-]/i.test(line);
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/^[-•*]\s*/, "").trim();
+    if (!line) {
+      finalizeQuestion();
+      continue;
+    }
+
+    if (isQuestionStart(line)) {
+      finalizeQuestion();
+      current = {
+        text: [line.replace(/^(q(?:uestion)?\s*)?(\d+|[ivx]+)[\.):-]\s*/i, "").replace(/^(\d+)[\.)]\s+/, "")],
+        options: [],
+        answer: "",
+        positiveMarks: 1,
+        negativeMarks: 0,
+        solution: [],
+      };
+      continue;
+    }
+
+    if (!current) {
+      current = {
+        text: [line],
+        options: [],
+        answer: "",
+        positiveMarks: 1,
+        negativeMarks: 0,
+        solution: [],
+      };
+      continue;
+    }
+
+    if (isOptionLine(line)) {
+      const optionText = line.replace(/^(\(?[A-Da-d]\)?|[1-4])[\.\):]\s*/, "").trim();
+      if (!optionText) continue;
+      current.options.push(optionText);
+      continue;
+    }
+
+    if (isAnswerLine(line)) {
+      current.answer = line.replace(/^(answer|correct\s*answer|ans)\s*[:\-]\s*/i, "").trim();
+      continue;
+    }
+
+    if (isMarksLine(line)) {
+      const match = line.match(/([0-9.]+)(?:\s*[,/]\s*([0-9.]+))?/i);
+      if (match) {
+        current.positiveMarks = parseFloat(match[1]) || 1;
+        if (match[2]) current.negativeMarks = parseFloat(match[2]) || 0;
+      }
+      continue;
+    }
+
+    current.text.push(line);
+  }
+
+  finalizeQuestion();
+  return questions;
+}
+
+async function extractPdfText(fileData: string, mimeType: string) {
+  if (!fileData) return "";
+  try {
+    // Try to require the package (handles CommonJS vs ESM shapes)
+    let pdfParse: any;
+    try {
+      pdfParse = require('pdf-parse');
+    } catch (reqErr) {
+      const pdfModule = await import("pdf-parse");
+      pdfParse = (pdfModule as any).default || pdfModule;
+    }
+
+    const buffer = Buffer.from(fileData, "base64");
+    const result = await pdfParse(buffer, { max: 0 });
+    if (result && typeof result.text === 'string') return result.text;
+    if (typeof result === 'string') return result;
+    return "";
+  } catch (error) {
+    console.warn("Local PDF parse failed, falling back to empty text", error && error.stack ? error.stack : error);
+    return "";
+  }
+}
+
 app.post("/api/extract", async (req, res) => {
   try {
     const { fileData, mimeType, isText, text } = req.body;
 
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(500).json({ error: "GEMINI_API_KEY is not configured." });
-    }
-
-    let contentsInput: any[] = [];
-    const promptText = `You are an expert exam paper parser specializing in GATE, TCS NQT, placement, and competitive exams.
-Extract ALL questions from the provided document or text with 100% precision.
-
-Instructions for question fields:
-1. "text": The complete question text. Preserve original line breaks and formatting. For math formulas, use standard LaTeX notation enclosed in $...$ or $$...$$ (e.g., $x^2$, $\\frac{a}{b}$, $\\Theta(n \\log n)$, $\\int_0^1 f(x)dx$). If the question contains code, format it in triple backticks \`\`\`.
-2. "options": Array of 4 strings corresponding to options (A, B, C, D) for MCQ and MSQ. Strip prefixes like "(A)", "A.", "Option 1". Use $...$ for LaTeX in options. Provide empty array [] for NAT questions.
-3. "correctAnswer": For MCQ, option index '0', '1', '2', or '3'. For MSQ, comma-separated option indices like '0,2'. For NAT, exact numeric value (e.g., '12.5') or range 'min:max' (e.g., '2.4:2.6').
-4. "type": Must be "MCQ", "MSQ", or "NAT".
-5. "positiveMarks": Number (e.g., 1 or 2).
-6. "negativeMarks": Number. CRITICAL: For TCS / TCS NQT papers or placement papers, there is NO negative marking (set negativeMarks: 0). For GATE MCQ, set 0.33 for 1-mark and 0.66 for 2-mark (GATE MSQ and NAT have 0 negative marks).
-7. "solution": Detailed solution explanation if provided in the text.`;
+    let questions: any[] = [];
+    let extractedText = "";
 
     if (isText && text) {
-      contentsInput = [text, promptText];
+      extractedText = String(text || "");
+      questions = parseQuestionsFromText(extractedText);
     } else if (fileData) {
-      // Use native PDF multimodal capabilities of Gemini 3.6 Flash
-      // This directly reads PDF text, layout, mathematical formulas, and options with top precision
-      contentsInput = [
-        {
-          inlineData: {
-            data: fileData,
-            mimeType: mimeType || "application/pdf",
-          },
-        },
-        promptText,
-      ];
+      extractedText = await extractPdfText(fileData, mimeType || "application/pdf");
+      questions = parseQuestionsFromText(extractedText);
     } else {
       return res.status(400).json({ error: "No document or text provided." });
     }
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: contentsInput,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            questions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  type: {
-                    type: Type.STRING,
-                    description: "Question type: 'MCQ', 'MSQ', or 'NAT'",
-                  },
-                  text: {
-                    type: Type.STRING,
-                    description: "The main question text, including equations and formatting.",
-                  },
-                  options: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: "Array of 4 options for MCQ/MSQ. Empty for NAT.",
-                  },
-                  correctAnswer: {
-                    type: Type.STRING,
-                    description: "Correct option index(es) like '0' or '0,1' for MSQ, or numeric answer/range for NAT.",
-                  },
-                  positiveMarks: {
-                    type: Type.NUMBER,
-                    description: "Positive marks for correct answer, usually 1 or 2.",
-                  },
-                  negativeMarks: {
-                    type: Type.NUMBER,
-                    description: "Negative marks for wrong answer. Usually 0.33 or 0.66 for MCQ. 0 for MSQ/NAT.",
-                  },
-                  solution: {
-                    type: Type.STRING,
-                    description: "Solution explanation, if available.",
+    if (questions.length === 0 && process.env.GEMINI_API_KEY) {
+      try {
+        const promptText = `You are an expert exam paper parser specializing in GATE, TCS NQT, placement, and competitive exams.
+Extract ALL questions from the provided document or text with 100% precision.`;
+
+        const contentsInput = isText && text
+          ? [text, promptText]
+          : [{ inlineData: { data: fileData, mimeType: mimeType || "application/pdf" } }, promptText];
+
+        const response = await ai.models.generateContent({
+          model: "gemini-3.6-flash",
+          contents: contentsInput,
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      type: { type: Type.STRING },
+                      text: { type: Type.STRING },
+                      options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      correctAnswer: { type: Type.STRING },
+                      positiveMarks: { type: Type.NUMBER },
+                      negativeMarks: { type: Type.NUMBER },
+                      solution: { type: Type.STRING },
+                    },
+                    required: ["type", "text", "correctAnswer", "positiveMarks", "negativeMarks"],
                   },
                 },
-                required: ["type", "text", "correctAnswer", "positiveMarks", "negativeMarks"],
               },
+              required: ["questions"],
             },
           },
-          required: ["questions"],
-        },
-      },
-    });
+        });
 
-    let rawText = response.text || "";
-    // Clean potential markdown wrapping
-    if (rawText.startsWith("```json")) {
-      rawText = rawText.replace(/^```json\s*/, "").replace(/\s*```$/, "");
-    } else if (rawText.startsWith("```")) {
-      rawText = rawText.replace(/^```\s*/, "").replace(/\s*```$/, "");
+        let rawText = response.text || "";
+        if (rawText.startsWith("```json")) {
+          rawText = rawText.replace(/^```json\s*/, "").replace(/\s*```$/, "");
+        } else if (rawText.startsWith("```")) {
+          rawText = rawText.replace(/^```\s*/, "").replace(/\s*```$/, "");
+        }
+
+        const parsedData = JSON.parse(rawText);
+        questions = parsedData.questions || (Array.isArray(parsedData) ? parsedData : []);
+      } catch (aiError: any) {
+        console.warn("Gemini fallback failed", aiError);
+      }
     }
 
-    const parsedData = JSON.parse(rawText);
-    let questions = parsedData.questions || (Array.isArray(parsedData) ? parsedData : []);
-
-    // Clean up text formatting and escaped string issues
     questions = questions.map((q: any) => ({
       ...q,
       text: typeof q.text === 'string' ? q.text.replace(/\\n/g, '\n').replace(/\\t/g, '\t') : '',
@@ -140,7 +256,8 @@ Instructions for question fields:
       correctAnswer: typeof q.correctAnswer === 'string' ? q.correctAnswer.trim() : String(q.correctAnswer || '0')
     }));
 
-    res.json({ questions });
+    // Include extractedText to help debug cases where parsing yields no questions.
+    res.json({ questions, extractedText });
   } catch (error: any) {
     console.error("Extraction error:", error);
     res.status(500).json({ error: error.message || "Failed to extract questions." });
