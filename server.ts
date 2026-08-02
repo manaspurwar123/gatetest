@@ -43,6 +43,52 @@ function normalizeText(text: string) {
     .trim();
 }
 
+function preprocessExtractedText(raw: string) {
+  if (!raw) return "";
+  const normalized = normalizeText(raw);
+  const lines = normalized.split("\n").map((l) => l.trim());
+
+  // Frequency map to detect repeating headers/footers
+  const freq: Record<string, number> = {};
+  for (const l of lines) {
+    if (!l) continue;
+    const key = l.length > 60 ? l.slice(0, 60) : l;
+    freq[key] = (freq[key] || 0) + 1;
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    if (!line) continue;
+
+    // Drop lines that are likely page numbers
+    if (/^\d{1,4}$/.test(line)) continue;
+
+    // Drop repeating header/footer lines seen across pages
+    const key = line.length > 60 ? line.slice(0, 60) : line;
+    if (freq[key] >= 3) continue;
+
+    // Join hyphenated words at line breaks
+    if (line.endsWith("-") && i + 1 < lines.length) {
+      line = line.slice(0, -1) + lines[i + 1];
+      i += 1;
+    } else if (
+      i + 1 < lines.length &&
+      line.length < 80 &&
+      /^[a-z\(\"']/.test(lines[i + 1])
+    ) {
+      // Probably a wrapped line; join with next line if next starts lowercase or punctuation
+      line = line + " " + lines[i + 1];
+      i += 1;
+    }
+
+    out.push(line);
+  }
+
+  // Re-normalize joined text
+  return normalizeText(out.join("\n"));
+}
+
 function parseQuestionsFromText(text: string) {
   const cleaned = normalizeText(text);
   if (!cleaned) return [];
@@ -183,13 +229,16 @@ app.post("/api/extract", async (req, res) => {
     const { fileData, mimeType, isText, text } = req.body;
 
     let questions: any[] = [];
+    let rawExtractedText = "";
     let extractedText = "";
 
     if (isText && text) {
-      extractedText = String(text || "");
+      rawExtractedText = String(text || "");
+      extractedText = preprocessExtractedText(rawExtractedText);
       questions = parseQuestionsFromText(extractedText);
     } else if (fileData) {
-      extractedText = await extractPdfText(fileData, mimeType || "application/pdf");
+      rawExtractedText = await extractPdfText(fileData, mimeType || "application/pdf");
+      extractedText = preprocessExtractedText(rawExtractedText);
       questions = parseQuestionsFromText(extractedText);
     } else {
       return res.status(400).json({ error: "No document or text provided." });
@@ -256,8 +305,8 @@ Extract ALL questions from the provided document or text with 100% precision.`;
       correctAnswer: typeof q.correctAnswer === 'string' ? q.correctAnswer.trim() : String(q.correctAnswer || '0')
     }));
 
-    // Include extractedText to help debug cases where parsing yields no questions.
-    res.json({ questions, extractedText });
+    // Include both raw and preprocessed extractedText to help debug when parsing fails.
+    res.json({ questions, extractedText, rawExtractedText });
   } catch (error: any) {
     console.error("Extraction error:", error);
     res.status(500).json({ error: error.message || "Failed to extract questions." });
