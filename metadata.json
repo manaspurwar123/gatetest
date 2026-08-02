@@ -1,0 +1,6 @@
+{
+  "name": "GATE AI CBT Portal",
+  "description": "Official Computer-Based Mock Test Platform with AI PDF Question Extraction & GATE Scientific Calculator",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
